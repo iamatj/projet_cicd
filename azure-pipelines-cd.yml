@@ -1,0 +1,102 @@
+trigger: none
+pr: none
+
+resources:
+  pipelines:
+    - pipeline: ci
+      source: CI Create Website
+      trigger:
+        branches:
+          include:
+            - main
+
+parameters:
+  - name: terraform_action
+    displayName: Terraform action
+    type: string
+    default: apply
+    values:
+      - apply
+      - destroy
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  TF_WORKING_DIR: terraform
+  APP_DIR: app
+  WEBAPP_NAME: mon-app-web
+  RESOURCE_GROUP: rg-monapp
+  AZURE_SERVICE_CONNECTION: myservice-connexion
+  TF_STATE_RESOURCE_GROUP: rg-tfstate
+  TF_STATE_STORAGE_ACCOUNT: sttfstate01atj
+  TF_STATE_CONTAINER: tfstate
+  TF_STATE_KEY: webapp.terraform.tfstate
+  TERRAFORM_VERSION: 1.9.5
+
+stages:
+  - stage: Terraform
+    displayName: Terraform
+    jobs:
+      - job: Infra
+        displayName: Initialize and run Terraform
+        steps:
+          - checkout: self
+
+          - script: |
+              set -e
+              if ! command -v unzip >/dev/null 2>&1; then
+                sudo apt-get update -y
+                sudo apt-get install -y unzip
+              fi
+              curl -fsSL -o /tmp/terraform.zip "https://releases.hashicorp.com/terraform/$(TERRAFORM_VERSION)/terraform_$(TERRAFORM_VERSION)_linux_amd64.zip"
+              sudo unzip -j -o /tmp/terraform.zip terraform -d /usr/local/bin
+              sudo chmod +x /usr/local/bin/terraform
+              terraform version
+            displayName: Install Terraform $(TERRAFORM_VERSION)
+
+          - task: AzureCLI@2
+            displayName: Terraform init + ${{ parameters.terraform_action }}
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(TF_WORKING_DIR)
+              inlineScript: |
+                set -e
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                terraform init \
+                  -backend-config="resource_group_name=$(TF_STATE_RESOURCE_GROUP)" \
+                  -backend-config="storage_account_name=$(TF_STATE_STORAGE_ACCOUNT)" \
+                  -backend-config="container_name=$(TF_STATE_CONTAINER)" \
+                  -backend-config="key=$(TF_STATE_KEY)" \
+                  -backend-config="use_azuread_auth=true"
+                terraform ${{ parameters.terraform_action }} -auto-approve
+
+  - stage: Deploy
+    displayName: Deploy
+    dependsOn: Terraform
+    condition: and(succeeded(), eq('${{ parameters.terraform_action }}', 'apply'))
+    jobs:
+      - job: DeployWebApp
+        displayName: Deploy artifact to Azure Web App
+        steps:
+          - checkout: none
+
+          - download: ci
+            displayName: Download site-web artifact from CI
+            artifact: site-web
+
+          - task: AzureWebApp@1
+            displayName: Deploy ZIP package
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              appType: webAppLinux
+              appName: $(WEBAPP_NAME)
+              resourceGroupName: $(RESOURCE_GROUP)
+              package: $(Pipeline.Workspace)/ci/site-web/site-web.zip
+              deploymentMethod: zipDeploy
